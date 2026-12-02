@@ -1,0 +1,32 @@
+# Audio-Book-Generator
+
+> 60 秒内能核对的结果是：一本带文字层的技术书 PDF 被按章节标题切开并排进后台队列，接上你自己的本地朗读服务后，离开倒杯咖啡就能按章取到离线 WAV，不必再分段复制、逐段导出、手动改文件名。
+
+## Suitable For (何时推荐)
+
+适合手头有一本带文字层的技术书 PDF、不想按章复制文本再手动改文件名的人。推荐先跑仓库自带测试确认章节切开，再接上你已经在跑的本地朗读服务。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合扫描版或抽不出文字层的 PDF，抽不出正文就切不出章节。
+- 不适合要求影院级多角色配音、而本地朗读服务本身做不到的人。
+- 不适合多人同时使用，或要放到公网当托管服务。
+- 不适合要出视频、字幕或背景音乐的人。产物是分段 WAV。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/audio-book-generator
+cd audio-book-generator
+npm ci
+npm test
+npm start
+```
+
+## Architecture & License
+
+本机 Node.js 服务用 pdfjs-dist 抽取 PDF 文字，按章节标题切开后排队，再把每段交给 `INDEX_TTS_URL` 指向的本地朗读服务，WAV 写到 `data/audio/<bookId>/<chapterId>/<segmentId>.wav`。仓库根目录目前没有 LICENSE 文件，这里不另造协议名。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节：改一句、上架发行、以及没有本地朗读服务时，旧工作流或商业平台仍然更合适。仓库地址：https://github.com/magele758/audio-book-generator
