@@ -1,5 +1,5 @@
 // Index-TTS rejects text longer than 500 characters.
-const INDEX_TTS_LIMIT = 500;
+export const INDEX_TTS_LIMIT = 500;
 const DEFAULT_MAX_CHARS = 320;
 
 const SENTENCE_ENDINGS = new Set(['。', '！', '？', '!', '?', '；', ';', '\n']);
