@@ -21,9 +21,11 @@ import {
   readProgress,
   readRegistry,
   readTtsSettings,
+  regenerateVoiceMismatches,
   saveBookProgress,
   saveTtsSettings,
   saveVoiceRef,
+  updateSegmentText,
 } from './library.js';
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url));
@@ -54,21 +56,31 @@ function clip(text, limit) {
   return `${body.slice(0, limit - 1).trimEnd()}…`;
 }
 
-function presentSegment(segment) {
+function isVoiceStale(segment, voice) {
+  if (!voice || segment.audio?.status !== 'ready') return false;
+  const stamped = segment.audio?.voiceSha256 || '';
+  const current = voice.voiceConfigured ? (voice.voiceSha256 || '') : '';
+  if (current) return stamped !== current;
+  return stamped.length > 0;
+}
+
+function presentSegment(segment, voice) {
+  const audio = {
+    status: segment.audio.status,
+    bytes: segment.audio.bytes,
+    error: segment.audio.error,
+  };
+  if (isVoiceStale(segment, voice)) audio.voiceStale = true;
   return {
     id: segment.id,
     index: segment.index,
     text: clip(segment.text, 80),
     fullText: String(segment.text || ''),
-    audio: {
-      status: segment.audio.status,
-      bytes: segment.audio.bytes,
-      error: segment.audio.error,
-    },
+    audio,
   };
 }
 
-export function presentBook(book) {
+export function presentBook(book, voice = null) {
   return {
     ...book,
     chapters: book.chapters.map((chapter) => ({
@@ -77,7 +89,7 @@ export function presentBook(book) {
       title: chapter.title,
       text: chapter.text,
       preview: previewOf(chapter),
-      segments: (chapter.segments || []).map(presentSegment),
+      segments: (chapter.segments || []).map((segment) => presentSegment(segment, voice)),
     })),
   };
 }
@@ -337,6 +349,7 @@ async function ttsStatus(libraryDir) {
   const voiceConfigured = await hasVoiceRef(libraryDir);
   return {
     voiceConfigured,
+    voiceSha256: voiceConfigured ? (settings.voiceSha256 || '') : '',
     tts: {
       baseUrl: settings.baseUrl,
       lang: settings.lang,
@@ -344,6 +357,13 @@ async function ttsStatus(libraryDir) {
       voiceName: voiceConfigured ? settings.voiceName : '',
       voiceConfigured,
     },
+  };
+}
+
+function publicVoiceStatus(status) {
+  return {
+    voiceConfigured: status.voiceConfigured,
+    tts: status.tts,
   };
 }
 
@@ -360,13 +380,14 @@ async function handle(req, res, context) {
   if (req.method === 'POST' && pathname === '/api/import') {
     const payload = await readJson(req);
     const result = await importDocument(libraryDir, payload, fetchImpl);
-    sendJson(res, 201, { text: result.text, book: presentBook(result.book) });
+    const status = await ttsStatus(libraryDir);
+    sendJson(res, 201, { text: result.text, book: presentBook(result.book, status) });
     return;
   }
 
   if (req.method === 'DELETE' && pathname === '/api/voice') {
     await context.generationGate(() => deleteVoiceRef(libraryDir));
-    sendJson(res, 200, await ttsStatus(libraryDir));
+    sendJson(res, 200, publicVoiceStatus(await ttsStatus(libraryDir)));
     return;
   }
 
@@ -383,6 +404,12 @@ async function handle(req, res, context) {
     return;
   }
 
+  if (req.method === 'POST' && pathname === '/api/voice/purge') {
+    await context.generationGate(() => clearGeneratedAudio(libraryDir));
+    sendJson(res, 200, { purged: true });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/voice') {
     const payload = await readJson(req);
     if (typeof payload.wavBase64 !== 'string' || payload.wavBase64.trim() === '') {
@@ -390,8 +417,14 @@ async function handle(req, res, context) {
     }
     const bytes = Buffer.from(payload.wavBase64, 'base64');
     if (bytes.length === 0) throw httpError(400, 'empty wav');
-    await saveVoiceRef(libraryDir, bytes, payload.filename);
-    sendJson(res, 200, await ttsStatus(libraryDir));
+    await context.generationGate(async () => {
+      const before = await readTtsSettings(libraryDir);
+      const saved = await saveVoiceRef(libraryDir, bytes, payload.filename);
+      if (saved.voiceSha256 && saved.voiceSha256 !== before.voiceSha256) {
+        await regenerateVoiceMismatches(libraryDir, { synthesizer });
+      }
+    });
+    sendJson(res, 200, publicVoiceStatus(await ttsStatus(libraryDir)));
     return;
   }
 
@@ -402,7 +435,7 @@ async function handle(req, res, context) {
       lang: payload.lang,
       durationFactor: payload.durationFactor,
     });
-    sendJson(res, 200, await ttsStatus(libraryDir));
+    sendJson(res, 200, publicVoiceStatus(await ttsStatus(libraryDir)));
     return;
   }
 
@@ -428,7 +461,7 @@ async function handle(req, res, context) {
     const status = await ttsStatus(libraryDir);
     const progress = await readProgress(libraryDir);
     sendJson(res, 200, {
-      books: registry.books.map(presentBook),
+      books: registry.books.map((book) => presentBook(book, status)),
       voiceConfigured: status.voiceConfigured,
       tts: status.tts,
       progress,
@@ -451,7 +484,7 @@ async function handle(req, res, context) {
   if (req.method === 'GET' && bookMatch) {
     const book = await getBook(libraryDir, requireId(decodeURIComponent(bookMatch[1])));
     if (!book) throw httpError(404, 'book not found');
-    sendJson(res, 200, { book: presentBook(book) }, req);
+    sendJson(res, 200, { book: presentBook(book, await ttsStatus(libraryDir)) }, req);
     return;
   }
 
@@ -471,7 +504,8 @@ async function handle(req, res, context) {
         skipFailed,
         returnDelta: true,
       }));
-      const pending = pendingCount(result.book);
+      const status = await ttsStatus(libraryDir);
+      const pending = pendingCount(result.book, undefined, status.voiceSha256);
       sendJson(res, 200, {
         bookId,
         chapterId: null,
@@ -487,8 +521,9 @@ async function handle(req, res, context) {
       signal,
       skipFailed,
     }));
-    const pending = pendingCount(book);
-    sendJson(res, 200, { book: presentBook(book), done: pending === 0, pending }, req);
+    const status = await ttsStatus(libraryDir);
+    const pending = pendingCount(book, undefined, status.voiceSha256);
+    sendJson(res, 200, { book: presentBook(book, status), done: pending === 0, pending }, req);
     return;
   }
 
@@ -513,7 +548,8 @@ async function handle(req, res, context) {
         skipFailed,
         returnDelta: true,
       }));
-      const pending = pendingCount(result.book, chapterId);
+      const status = await ttsStatus(libraryDir);
+      const pending = pendingCount(result.book, chapterId, status.voiceSha256);
       sendJson(res, 200, {
         bookId,
         chapterId,
@@ -530,8 +566,28 @@ async function handle(req, res, context) {
       fromSegmentIndex,
       skipFailed,
     }));
-    const pending = pendingCount(book, chapterId);
-    sendJson(res, 200, { book: presentBook(book), done: pending === 0, pending }, req);
+    const status = await ttsStatus(libraryDir);
+    const pending = pendingCount(book, chapterId, status.voiceSha256);
+    sendJson(res, 200, { book: presentBook(book, status), done: pending === 0, pending }, req);
+    return;
+  }
+
+  const segmentTextMatch = pathname.match(/^\/api\/books\/([^/]+)\/chapters\/([^/]+)\/segments\/([^/]+)$/);
+  if (req.method === 'POST' && segmentTextMatch) {
+    const bookId = requireId(decodeURIComponent(segmentTextMatch[1]));
+    const chapterId = requireId(decodeURIComponent(segmentTextMatch[2]));
+    const segmentId = requireId(decodeURIComponent(segmentTextMatch[3]));
+    const payload = await readJson(req);
+    const result = await context.generationGate(() => updateSegmentText(
+      libraryDir,
+      bookId,
+      chapterId,
+      segmentId,
+      payload.text,
+      { synthesizer },
+    ));
+    const status = await ttsStatus(libraryDir);
+    sendJson(res, 200, { book: presentBook(result.book, status) });
     return;
   }
 
